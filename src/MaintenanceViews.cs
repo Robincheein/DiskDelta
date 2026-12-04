@@ -1096,6 +1096,7 @@ namespace DiskDelta
                         archived ? "\n转存备份：" + record.Archive : "\n原盘备份：无";
                     if (localBackup && archived) staging += "\n转存备份：" + record.Archive;
                     if (MigrationRecord.IsOrdinaryDirectory(record.Staging)) staging += "\n暂存：" + record.Staging;
+                    if (MigrationRecord.IsOrdinaryDirectory(record.Recreated)) staging += "\n迁移期间新建的目录：" + record.Recreated;
                 }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
@@ -1128,7 +1129,8 @@ namespace DiskDelta
                 var record = service.Preview(source.Text.Trim(), destination.Text.Trim());
                 WriteDestination(record.Target);
                 if (!MaintenanceView.Confirm(this, "请确认相关软件已关闭。\n\n原路径：" + record.Source +
-                    "\n目标路径：" + record.Target + "\n\n程序会复制并校验文件，保留原盘备份，然后在原路径建立目录联接。",
+                    "\n目标路径：" + record.Target + "\n\n程序会复制并校验文件，保留原盘备份，然后在原路径建立目录联接。" +
+                    "\n如果后台程序在校验期间重建了原目录，新写入的文件会另行保留，并在日志中显示位置。",
                     "确认迁移目录")) return;
                 await Run(record, "正在复制、校验和建立联接…", log =>
                 {
@@ -1225,6 +1227,11 @@ namespace DiskDelta
         private void AppendLog(string text)
         {
             if (IsDisposed) return;
+            if (text.StartsWith(FolderMigration.PhaseProgressPrefix, StringComparison.Ordinal))
+            {
+                ShowWorkingPhase(text.Substring(FolderMigration.PhaseProgressPrefix.Length));
+                return;
+            }
             if (text.StartsWith(FolderMigration.CopyProgressPrefix, StringComparison.Ordinal))
             {
                 int seconds;
@@ -1234,20 +1241,21 @@ namespace DiskDelta
                     verificationRow.Visible = seconds >= 0;
                     if (seconds >= 0)
                     {
-                        verificationBar.Style = ProgressBarStyle.Marquee;
-                        verificationText.Text = "正在复制 · 已用 " + seconds.ToString("N0") + " 秒";
+                        ShowWorkingPhase("正在复制 · 已用 " + seconds.ToString("N0") + " 秒");
                     }
                 }
                 return;
             }
-            if (text.StartsWith(FolderMigration.VerificationProgressPrefix, StringComparison.Ordinal))
+            bool releasing = text.StartsWith(FolderMigration.ReleaseProgressPrefix, StringComparison.Ordinal);
+            if (releasing || text.StartsWith(FolderMigration.VerificationProgressPrefix, StringComparison.Ordinal))
             {
-                string[] values = text.Substring(FolderMigration.VerificationProgressPrefix.Length).Split(' ');
+                string prefix = releasing ? FolderMigration.ReleaseProgressPrefix : FolderMigration.VerificationProgressPrefix;
+                string[] values = text.Substring(prefix.Length).Split(' ');
                 int count, total;
                 if (values.Length == 2 && int.TryParse(values[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out count) &&
                     int.TryParse(values[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out total) &&
                     count >= -1 && total >= -1 && (total == -1 || count <= total))
-                    UpdateVerification(count, total);
+                    UpdateFileProgress(count, total, releasing ? "释放备份" : "校验");
                 return;
             }
             migrationLog.AppendText(DateTime.Now.ToString("HH:mm:ss") + "  " + text + Environment.NewLine);
@@ -1268,20 +1276,26 @@ namespace DiskDelta
             });
         }
 
-        private void UpdateVerification(int count, int total)
+        private void ShowWorkingPhase(string text)
+        {
+            verificationRow.Visible = true;
+            verificationBar.Style = ProgressBarStyle.Marquee;
+            verificationText.Text = text;
+        }
+
+        private void UpdateFileProgress(int count, int total, string phase)
         {
             verificationRow.Visible = count >= 0;
             if (count < 0) return;
             if (total < 0)
             {
-                verificationText.Text = "正在统计待校验文件…";
-                verificationBar.Style = ProgressBarStyle.Marquee;
+                ShowWorkingPhase("正在统计待处理文件…");
                 return;
             }
             int percent = total == 0 ? 100 : (int)(100L * count / total);
             verificationBar.Style = ProgressBarStyle.Continuous;
             verificationBar.Value = percent;
-            verificationText.Text = "校验 " + percent + "%   " + count.ToString("N0") + " / " + total.ToString("N0") + " 个文件";
+            verificationText.Text = phase + " " + percent + "%   " + count.ToString("N0") + " / " + total.ToString("N0") + " 个文件";
         }
 
         private async Task Run(MigrationRecord record, string message, Func<Action<string>, string> action)
@@ -1292,19 +1306,29 @@ namespace DiskDelta
             status.Text = message;
             migrationLog.Clear();
             AppendLog(message);
-            IProgress<string> progress = new Progress<string>(AppendLog);
+            var lines = new Queue<string>();
+            bool collect = true;
+            Action<string> enqueue = line => { lock (lines) { if (collect) lines.Enqueue(line); } };
+            Action drain = () =>
+            {
+                string[] batch;
+                lock (lines) { batch = lines.ToArray(); lines.Clear(); }
+                foreach (string line in batch) AppendLog(line);
+            };
+            string outcome;
+            using (var logTimer = new Timer { Interval = 100 })
+            {
+                logTimer.Tick += delegate { drain(); };
+                logTimer.Start();
+                try { outcome = await Task.Run(() => action(enqueue)); }
+                catch (Exception ex) { outcome = "操作中断 · " + ex.Message; }
+                logTimer.Stop();
+                lock (lines) collect = false;
+                drain();
+            }
             try
             {
-                string result = await Task.Run(() => action(progress.Report));
-                if (!IsDisposed) { status.Text = result; AppendLog(result); }
-            }
-            catch (Exception ex)
-            {
-                if (!IsDisposed)
-                {
-                    status.Text = "操作中断 · " + ex.Message;
-                    AppendLog(status.Text);
-                }
+                if (!IsDisposed) { status.Text = outcome; AppendLog(outcome); }
             }
             finally
             {

@@ -110,19 +110,29 @@ namespace DiskDelta
             using (SafeFileHandle handle = Open(path, ReadAttributes | DeleteAccess, 0, false))
             {
                 Info current;
-                if (handle.IsInvalid || !GetFileInformationByHandle(handle, out current) ||
-                    (current.Attributes & protectedAttributes) != 0 || current.Links != 1 ||
+                if (handle.IsInvalid || !GetFileInformationByHandle(handle, out current))
+                {
+                    if (verifiedMigration) throw Error("无法打开备份文件以释放", path);
+                    return false;
+                }
+                if ((current.Attributes & protectedAttributes) != 0 || current.Links != 1 ||
                     !expected.Matches(current) || !MatchesPath(handle, path))
                     return false;
+                bool deleted;
                 if ((current.Attributes & FileAttributes.ReadOnly) != 0)
                 {
                     const int FileDispositionInfoEx = 21;
                     const uint Delete = 1, IgnoreReadOnly = 0x10;
                     uint flags = Delete | IgnoreReadOnly;
-                    return SetFileInformationByHandle(handle, FileDispositionInfoEx, ref flags, sizeof(uint));
+                    deleted = SetFileInformationByHandle(handle, FileDispositionInfoEx, ref flags, sizeof(uint));
                 }
-                byte delete = 1;
-                return SetFileInformationByHandle(handle, 4, ref delete, 1);
+                else
+                {
+                    byte delete = 1;
+                    deleted = SetFileInformationByHandle(handle, 4, ref delete, 1);
+                }
+                if (!deleted && verifiedMigration) throw Error("无法释放备份文件", path);
+                return deleted;
             }
         }
 

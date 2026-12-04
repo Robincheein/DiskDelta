@@ -23,6 +23,7 @@ namespace DiskDelta
         [XmlIgnore] public string Backup { get { return Source + ".DiskDelta-" + Id + ".backup"; } }
         [XmlIgnore] public string PendingLink { get { return Source + ".DiskDelta-" + Id + ".link"; } }
         [XmlIgnore] public string Staging { get { return Target + ".DiskDelta-" + Id + ".staging"; } }
+        [XmlIgnore] public string Recreated { get { return Source + ".DiskDelta-" + Id + ".recreated"; } }
         [XmlIgnore] public string Archive { get { return Target + ".DiskDelta-" + Id + ".backup"; } }
         public override string ToString() { return Path.GetFileName(Source) + "   →   " + Target; }
 
@@ -61,6 +62,8 @@ namespace DiskDelta
         // The same line protocol carries progress through the elevated migration pipe.
         internal const string VerificationProgressPrefix = "\u001eDiskDeltaVerify ";
         internal const string CopyProgressPrefix = "\u001eDiskDeltaCopy ";
+        internal const string PhaseProgressPrefix = "\u001eDiskDeltaPhase ";
+        internal const string ReleaseProgressPrefix = "\u001eDiskDeltaRelease ";
         private static readonly XmlSerializer Serializer = new XmlSerializer(typeof(MigrationRecord));
         private static readonly HashSet<string> Protected = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -158,6 +161,7 @@ namespace DiskDelta
             RequireNtfs(item.Target);
             using (Lock())
             {
+                ReportPhase(log, "检查源目录");
                 WriteLog(log, "检查源目录 " + item.Source);
                 var tree = ReadTree(item.Source);
                 if (installed && tree.Any(entry => !entry.Value && entry.Key.EndsWith(".sys", StringComparison.OrdinalIgnoreCase)))
@@ -174,13 +178,16 @@ namespace DiskDelta
                 PrivateFiles.VerifyDirectory(item.Source);
                 PrivateFiles.VerifyDirectory(item.Staging);
                 if (installed) InstalledMigration.RequireStopped(item.Source, item.Target);
-                WriteLog(log, "备份源目录 " + item.Backup);
-                MoveSource(item.Source, item.Backup, tree);
                 string emptyTarget = item.Staging + ".empty";
-                bool reservedEmpty = false;
+                bool reservedEmpty = false, sourceMoved = false, targetPromoted = false, preservedNewSource = false;
                 try
                 {
+                    ReportPhase(log, "备份并校验副本");
+                    WriteLog(log, "备份源目录 " + item.Backup);
+                    MoveSource(item.Source, item.Backup, tree);
+                    sourceMoved = true;
                     VerifyCopy(item.Backup, item.Staging, false, log);
+                    ReportPhase(log, "建立联接");
                     CheckDestination(item, false, log);
                     if (PrivateFiles.Exists(item.Target))
                     {
@@ -193,22 +200,41 @@ namespace DiskDelta
                     }
                     WriteLog(log, "写入最终目标 " + item.Target);
                     PrivateFiles.MoveDirectory(item.Staging, item.Target);
+                    targetPromoted = true;
                     WriteLog(log, "Windows API 建立目录联接 " + item.Source + " → " + item.Target);
                     PrivateFiles.CreateDirectory(item.PendingLink);
                     PrivateFiles.CreateJunction(item.PendingLink, item.Target);
+                    if (!installed && PrivateFiles.Exists(item.Source))
+                    {
+                        PrivateFiles.VerifyDirectory(item.Source);
+                        PrivateFiles.MoveDirectory(item.Source, item.Recreated);
+                        preservedNewSource = true;
+                        WriteLog(log, "后台程序重建了原目录，已另行保留：" + item.Recreated);
+                    }
                     PrivateFiles.MoveDirectory(item.PendingLink, item.Source);
                     if (!PrivateFiles.PointsTo(item.Source, item.Target))
                         throw new IOException("无法确认目录联接。请检查迁移记录里的两份目录。");
                 }
-                catch
+                catch (Exception ex)
                 {
                     WriteLog(log, "迁移未完成，正在尝试恢复原目录");
                     try
                     {
-                        if (PrivateFiles.PointsTo(item.Source, item.Target))
+                        if (sourceMoved && PrivateFiles.PointsTo(item.Source, item.Target))
                             Directory.Delete(PrivateFiles.Extended(item.Source), false);
-                        if (!PrivateFiles.Exists(item.Source))
+                        if (sourceMoved && !PrivateFiles.Exists(item.Source))
+                        {
                             PrivateFiles.MoveDirectory(item.Backup, item.Source);
+                            if (preservedNewSource) WriteLog(log, "后台新建目录仍保留在 " + item.Recreated);
+                        }
+                        else if (sourceMoved)
+                            throw new IOException("切换联接时原路径被其他程序重新创建。请先退出相关软件和自动更新程序。" +
+                                "\n原路径：" + item.Source + "\nC 盘备份：" + item.Backup +
+                                "\n已校验目标：" + item.Target + "\n待就位联接：" + item.PendingLink, ex);
+                        if (PrivateFiles.PointsTo(item.PendingLink, item.Target))
+                            Directory.Delete(PrivateFiles.Extended(item.PendingLink), false);
+                        if (targetPromoted && !PrivateFiles.Exists(item.Staging))
+                            PrivateFiles.MoveDirectory(item.Target, item.Staging);
                     }
                     finally
                     {
@@ -226,6 +252,11 @@ namespace DiskDelta
                     if (PrivateFiles.Exists(emptyTarget)) WriteLog(log, "原目标目录保留在 " + emptyTarget);
                 }
             }
+        }
+
+        private static void ReportPhase(Action<string> log, string phase)
+        {
+            WriteLog(log, PhaseProgressPrefix + phase);
         }
 
         private static void MoveSource(string source, string backup, Dictionary<string, bool> tree)
@@ -297,6 +328,7 @@ namespace DiskDelta
                 if (!PrivateFiles.PointsTo(item.Source, item.Target))
                     throw new IOException("原路径的联接已改动，已保留备份。");
                 PrivateFiles.VerifyDirectory(item.Target);
+                ReportPhase(log, "统计待删除的 C 盘备份文件");
                 var tree = ReadTree(item.Backup);
                 var files = tree.Where(entry => !entry.Value).Select(entry =>
                 {
@@ -386,15 +418,46 @@ namespace DiskDelta
             if (!PrivateFiles.PointsTo(item.Source, item.Target))
                 throw new IOException("原路径的联接已改动，已保留备份。");
             var result = new Cleanup.Result();
+            var elapsed = Stopwatch.StartNew();
+            int completed = 0;
+            WriteLog(log, ReleaseProgressPrefix + "0 " + files.Count.ToString(CultureInfo.InvariantCulture));
             foreach (BackupFile file in files)
             {
-                if (!delete(file)) { result.Skipped++; continue; }
-                result.Deleted++;
-                result.Bytes += file.Before.Size;
+                try
+                {
+                    if (delete(file))
+                    {
+                        result.Deleted++;
+                        result.Bytes += file.Before.Size;
+                    }
+                    else
+                    {
+                        if (result.Skipped < 5) WriteLog(log, "无法释放，文件已发生变化：" + file.Original);
+                        result.Skipped++;
+                    }
+                }
+                catch (IOException ex)
+                {
+                    if (result.Skipped < 5) WriteLog(log, ex.Message);
+                    result.Skipped++;
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    if (result.Skipped < 5) WriteLog(log, "无法释放 " + file.Original + " · " + ex.Message);
+                    result.Skipped++;
+                }
+                if (++completed == files.Count || elapsed.ElapsedMilliseconds >= 150)
+                {
+                    WriteLog(log, ReleaseProgressPrefix + completed.ToString(CultureInfo.InvariantCulture) + " " +
+                        files.Count.ToString(CultureInfo.InvariantCulture));
+                    elapsed.Restart();
+                }
             }
+            ReportPhase(log, "整理空备份目录");
             foreach (var entry in tree.Where(entry => entry.Value).OrderByDescending(entry => entry.Key.Length))
                 RemoveEmpty(Path.Combine(item.Backup, entry.Key));
             RemoveEmpty(item.Backup);
+            if (PrivateFiles.Exists(item.Backup)) WriteLog(log, "仍保留的 C 盘备份：" + item.Backup);
             return result;
         }
 
@@ -406,17 +469,12 @@ namespace DiskDelta
 
         private static bool TryRelease(BackupFile file)
         {
-            try
+            using (PrivateFiles.OpenForVerification(file.Target, "::$DATA"))
             {
-                using (PrivateFiles.OpenForVerification(file.Target, "::$DATA"))
-                {
-                    var current = PrivateFiles.ReadMigrationFile(file.Target, false);
-                    return file.Copy.Matches(current) &&
-                        PrivateFiles.TryDelete(file.Original, file.Before, verifiedMigration: true);
-                }
+                var current = PrivateFiles.ReadMigrationFile(file.Target, false);
+                return file.Copy.Matches(current) &&
+                    PrivateFiles.TryDelete(file.Original, file.Before, verifiedMigration: true);
             }
-            catch (IOException) { return false; }
-            catch (UnauthorizedAccessException) { return false; }
         }
 
         private static void RemoveEmpty(string path)

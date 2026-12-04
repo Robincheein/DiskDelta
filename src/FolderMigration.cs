@@ -333,11 +333,14 @@ namespace DiskDelta
                 var files = tree.Where(entry => !entry.Value).Select(entry =>
                 {
                     string path = Path.Combine(item.Backup, entry.Key);
-                    return new BackupFile { Original = path, Before = PrivateFiles.ReadMigrationFile(path, true) };
+                    return new BackupFile { Original = path };
                 }).ToList();
                 WriteLog(log, "直接删除已确认的 C 盘备份 " + item.Backup);
                 return RemoveBackupFiles(item, tree, files, file =>
-                    PrivateFiles.TryDelete(file.Original, file.Before, verifiedMigration: true), log);
+                {
+                    file.Before = PrivateFiles.ReadMigrationFile(file.Original, true, allowHardLinks: true);
+                    return PrivateFiles.TryDelete(file.Original, file.Before, verifiedMigration: true, allowHardLinks: true);
+                }, log);
             }
         }
 
